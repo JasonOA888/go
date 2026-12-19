@@ -979,6 +979,65 @@ func TestTrampoline(t *testing.T) {
 	}
 }
 
+const testTrampLoong64WriteBarrierSrc = `
+package main
+
+type T struct{ p *int }
+
+//go:noinline
+func f(t *T, q *int, a, b, c, d, e, g, h, i, j, k, l, m, n, o int) int {
+	a1, b1, c1, d1 := a*3, b*5, c*7, d*11
+	e1, g1, h1, i1 := e*13, g*17, h*19, i*23
+	j1, k1, l1, m1 := j*29, k*31, l*37, m*41
+	n1, o1 := n*43, o*47
+	p1, p2, p3, p4 := a^b, c^d, e^g, h^i
+	t.p = q
+	v := *t.p
+	return (a1 ^ v) + (b1 ^ v) + (c1 ^ v) + (d1 ^ v) + (e1 ^ v) + (g1 ^ v) + (h1 ^ v) +
+		(i1 ^ v) + (j1 ^ v) + (k1 ^ v) + (l1 ^ v) + (m1 ^ v) + (n1 ^ v) + (o1 ^ v) +
+		(p1 ^ v) + (p2 ^ v) + (p3 ^ v) + (p4 ^ v)
+}
+
+func main() {
+	println(f(new(T), new(int), 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14))
+}
+`
+
+func TestTrampolineLoong64WriteBarrier(t *testing.T) {
+	if testing.Short() && (runtime.GOOS != "linux" || runtime.GOARCH != "loong64") {
+		t.Skipf("skipping cross-build on %s/%s in short mode", runtime.GOOS, runtime.GOARCH)
+	}
+	testenv.MustHaveGoBuild(t)
+	t.Parallel()
+
+	dir := t.TempDir()
+	src := filepath.Join(dir, "main.go")
+	if err := os.WriteFile(src, []byte(testTrampLoong64WriteBarrierSrc), 0666); err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(dir, "main")
+	cmd := goCmd(t, "build", "-ldflags=-linkmode=internal -debugtramp=2", "-o", exe, src)
+	cmd.Env = append(cmd.Env, "GOOS=linux", "GOARCH=loong64", "CGO_ENABLED=0")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build failed: %v\n%s", err, out)
+	}
+	cmd = testenv.Command(t, testenv.GoToolPath(t), "tool", "objdump", "-s", "^main\\.f$", exe)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("objdump failed: %v\n%s", err, out)
+	}
+	call := regexp.MustCompile(`CALL runtime\.gcWriteBarrier[1-8]\+0-tramp[0-9]+\(SB\)`).FindIndex(out)
+	if call == nil {
+		t.Fatalf("write barrier trampoline not found:\n%s", out)
+	}
+	// The first instruction that references R20 after the call must not
+	// read the value left there by the trampoline.
+	if use := regexp.MustCompile(`(?m)^.*\bR20\b.*$`).Find(out[call[1]:]); use != nil &&
+		(!regexp.MustCompile(`\bMOVV [^,]+, R20\s*$`).Match(use) || bytes.Count(use, []byte("R20")) != 1) {
+		t.Errorf("R20 used before being reloaded after the write barrier trampoline: %s", use)
+	}
+}
+
 const testTrampCgoSrc = `
 package main
 
